@@ -79,7 +79,7 @@ Run `mechsim` as your normal user, not with `sudo`. Note that membership in the
 | `status` | show what is playing; exit status 0 if on, 1 if off |
 | `packs`, `list` | list sound packs: `*` is selected, `(playing)` is in use |
 | `pack [NAME]` | show or switch the sound pack |
-| `install ZIP [NAME]` | install a custom sound pack downloaded from mechvibes.com |
+| `install [ZIP] [NAME]` | install a custom sound pack downloaded from mechvibes.com |
 | `next`, `prev` | cycle through sound packs, skipping any that fail to load |
 | `vol [N]`, `volume [N]` | show or set the volume, 0-100 |
 | `help`, `-h`, `--help` | show help, including the paths in use |
