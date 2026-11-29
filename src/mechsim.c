@@ -158,7 +158,7 @@ static const char DEFAULT_CONFIG[] =
 	"# and run \"mechsim rest\" to apply.\n"
 	"\n"
 	"# Keyboard sound pack (see \"mechsim packs\").\n"
-	"PACK=eg-oreo\n"
+	"PACK=leogbog-reaper\n"
 #if MOUSEPACKS
 	"# Separate pack for mouse clicks. Empty borrows from the keyboard pack.\n"
     "MOUSE=0\n"
@@ -255,7 +255,7 @@ static void read_settings(FILE *f, config_t *c)
 
 static config_t load_config(void)
 {
-	config_t c = { .pack = "eg-oreo", .volume = 50, .mouse = 1, .notify = 1 };
+	config_t c = { .pack = "leogbog-reaper", .volume = 50, .mouse = 1, .notify = 1 };
 	FILE *f = fopen(g_config_path, "r");
 	if (f) {
 		read_settings(f, &c);
