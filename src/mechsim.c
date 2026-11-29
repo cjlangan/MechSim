@@ -135,10 +135,10 @@ static int is_dir(const char *path)
 enum {
 	CF_PACK,
 #if MOUSEPACKS
+    CF_MOUSE,
 	CF_MOUSEPACK,
 #endif
 	CF_VOLUME,
-	CF_MOUSE,
 	CF_NOTIFY,
 	CF_COUNT
 };
@@ -146,10 +146,10 @@ enum {
 static const char *const CF_NAMES[CF_COUNT] = {
 	[CF_PACK] = "PACK",
 #if MOUSEPACKS
+    [CF_MOUSE] = "MOUSE",
 	[CF_MOUSEPACK] = "MOUSEPACK",
 #endif
 	[CF_VOLUME] = "VOLUME",
-	[CF_MOUSE] = "MOUSE",
 	[CF_NOTIFY] = "NOTIFY",
 };
 
@@ -161,12 +161,12 @@ static const char DEFAULT_CONFIG[] =
 	"PACK=eg-oreo\n"
 #if MOUSEPACKS
 	"# Separate pack for mouse clicks. Empty borrows from the keyboard pack.\n"
+    "MOUSE=0\n"
 	"MOUSEPACK=\"\"\n"
 #endif
 	"# 0-100\n"
 	"VOLUME=50\n"
 	"# 0 ignores mouse buttons and the wheel.\n"
-	"MOUSE=1\n"
 	"# 0 suppresses desktop notifications.\n"
 	"NOTIFY=1\n";
 
@@ -233,6 +233,9 @@ static void read_settings(FILE *f, config_t *c)
 		case CF_MOUSEPACK:
 			snprintf(c->mousepack, sizeof(c->mousepack), "%s", val);
 			break;
+		case CF_MOUSE:
+			c->mouse = parse_bool(val);
+			break;
 #endif
 		case CF_VOLUME: {
 			int v = parse_volume(val);
@@ -242,9 +245,6 @@ static void read_settings(FILE *f, config_t *c)
 				c->volume = v > 100 ? 100 : v;
 			break;
 		}
-		case CF_MOUSE:
-			c->mouse = parse_bool(val);
-			break;
 		case CF_NOTIFY:
 			c->notify = parse_bool(val);
 			break;
@@ -274,9 +274,9 @@ static char *format_setting(const config_t *c, int key)
 	case CF_PACK:		text = c->pack; break;
 #if MOUSEPACKS
 	case CF_MOUSEPACK:	text = c->mousepack; break;
+	case CF_MOUSE:		number = c->mouse; break;
 #endif
 	case CF_VOLUME:		number = c->volume; break;
-	case CF_MOUSE:		number = c->mouse; break;
 	case CF_NOTIFY:		number = c->notify; break;
 	}
 	if (!text)
@@ -1635,6 +1635,7 @@ static int cmd_volume(config_t *c, char **args)
 	return apply(c, 1u << CF_VOLUME, "volume", text);
 }
 
+#if MOUSEPACKS
 static int cmd_mouse(config_t *c, char **args)
 {
 	const char *arg = args[0];
@@ -1652,13 +1653,12 @@ static int cmd_mouse(config_t *c, char **args)
 		fprintf(stderr, "usage: mechsim mouse on|off|toggle\n");
 		return 2;
 	}
-#if MOUSEPACKS
 	/* Load first, so the label reflects a mouse pack that had to be dropped. */
 	if (c->mouse && load_sounds(c) != 0)
 		return 1;
-#endif
 	return apply(c, 1u << CF_MOUSE, "mouse sounds", mouse_label(c));
 }
+#endif
 
 #if MOUSEPACKS
 static int cmd_mousepack(config_t *c, char **args)
@@ -1944,8 +1944,8 @@ static void usage(FILE *out)
 	      "  pack [NAME]           show or switch the sound pack\n"
 	      "  next | prev           cycle through sound packs\n"
 	      "  vol [N]               show or set the volume, 0-100\n"
-	      "  mouse [on|off|toggle] show or set click and wheel sounds\n"
 #if MOUSEPACKS
+	      "  mouse [on|off|toggle] show or set click and wheel sounds\n"
 	      "  mousepack [NAME|none] show or set the pack used for clicks\n"
 #endif
 	      "  install ZIP [NAME]    add a zipped sound pack (short: i)\n"
@@ -1986,8 +1986,8 @@ static const struct command {
 	{ "next",      NULL,      cmd_next,      CHANGES_STATE,    0, 0, NULL },
 	{ "prev",      NULL,      cmd_prev,      CHANGES_STATE,    0, 0, NULL },
 	{ "vol",       "volume",  cmd_volume,    CHANGES_WITH_ARG, 0, 1, NULL },
-	{ "mouse",     NULL,      cmd_mouse,     CHANGES_WITH_ARG, 0, 1, NULL },
 #if MOUSEPACKS
+	{ "mouse",     NULL,      cmd_mouse,     CHANGES_WITH_ARG, 0, 1, NULL },
 	{ "mousepack", NULL,      cmd_mousepack, CHANGES_WITH_ARG, 0, 1, NULL },
 #endif
 	{ "install",   "i",       cmd_install,   MANAGES_PACKS,    1, 2, "FILE.zip [NAME]" },
