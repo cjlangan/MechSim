@@ -33,6 +33,7 @@ mechsim on               # start in the background (eg-oreo at 50% by default)
 mechsim packs            # list sound packs
 mechsim pack turquoise   # switch packs
 mechsim vol 60           # set the volume
+mechsim install <zip>    # install a custom pack downloaded from mechvibes.com
 mechsim off              # stop
 ```
 
@@ -78,6 +79,7 @@ Run `mechsim` as your normal user, not with `sudo`. Note that membership in the
 | `status` | show what is playing; exit status 0 if on, 1 if off |
 | `packs`, `list` | list sound packs: `*` is selected, `(playing)` is in use |
 | `pack [NAME]` | show or switch the sound pack |
+| `install ZIP [NAME]` | install a custom sound pack downloaded from mechvibes.com |
 | `next`, `prev` | cycle through sound packs, skipping any that fail to load |
 | `vol [N]`, `volume [N]` | show or set the volume, 0-100 |
 | `help`, `-h`, `--help` | show help, including the paths in use |
@@ -102,14 +104,14 @@ Settings live in `~/.config/mechsim/config`, or
 created the first time you turn the player on or change a setting.
 
 ```bash
-PACK=eg-oreo
+PACK=leobog-reaper
 VOLUME=50
 NOTIFY=1
 ```
 
 | key | default | meaning |
 |---|---|---|
-| `PACK` | `eg-oreo` | keyboard sound pack |
+| `PACK` | `leobog-reaper` | keyboard sound pack |
 | `VOLUME` | `50` | 0-100 |
 | `NOTIFY` | `1` | `0` turns off desktop notifications |
 
@@ -142,55 +144,36 @@ Desktop notifications are sent with `notify-send` when it is installed.
 
 ## Available Sounds
 
-All 18 packs, ordered from deep thock to sharp click. The numbers are measured
+All 20 packs, ordered from deep thock to sharp click. The numbers are measured
 with `sox stat` on a real click from each pack, not guessed from the names.
 **bright Hz** is rough spectral frequency, **peak** is amplitude, so you can
 compare loudness without turning the volume up and down.
 
-| pack | bright Hz | length | peak | character |
-|---|---:|---:|---:|---|
-| nk-cream | 1530 | 206 ms | 0.22 | deepest thock, long tail |
-| cherrymx-red-pbt | 1840 | 158 ms | 0.34 | linear, soft, dry |
-| cherrymx-red-abs | 1840 | 151 ms | 0.17 | same pitch, much quieter |
-| holy-pandas | 2370 | 104 ms | 0.32 | short, snappy thock |
-| mxbrown-travel | 2370 | 130 ms | 0.22 | muted tactile |
-| cream-travel | 2800 | 130 ms | 0.34 | mid, punchy |
-| topre-purple-hybrid-pbt | 2890 | 177 ms | 0.19 | Topre-style soft thump |
-| turquoise | 2950 | 104 ms | 0.19 | short tactile tick, quiet |
-| cherrymx-black-pbt | 2990 | 160 ms | 0.40 | linear, fuller |
-| cherrymx-black-abs | 3020 | 99 ms | 0.39 | shorter, sharper |
-| eg-oreo | 3200 | 109 ms | 0.13 | thin and quiet (default) |
-| mxblack-travel | 3230 | 104 ms | 0.24 | linear, light |
-| cherrymx-blue-pbt | 3380 | 164 ms | 0.43 | clicky, loud |
-| cherrymx-brown-pbt | 3420 | 198 ms | 0.30 | long tactile |
-| eg-crystal-purple | 3800 | 129 ms | 0.12 | bright but very quiet |
-| mxblue-travel | 3830 | 104 ms | 0.45 | clicky, hard hit |
-| cherrymx-brown-abs | 4400 | 167 ms | 0.93 | very bright, very loud |
-| cherrymx-blue-abs | 5950 | 196 ms | 0.91 | classic sharp click |
+| pack | bright Hz | length | peak |
+|---|---:|---:|---|
+| creamy-generic | 1310 | 58 ms | 0.07 |
+| nk-cream | 1750 | 185 ms | 0.09 |
+| cherrymx-red-abs | 1840 | 151 ms | 0.17 |
+| cherrymx-red-pbt | 1840 | 158 ms | 0.34 |
+| holy-pandas | 2450 | 104 ms | 0.23 |
+| topre-purple-hybrid-pbt | 2880 | 177 ms | 0.19 |
+| cherrymx-black-pbt | 2990 | 160 ms | 0.40 |
+| turquoise | 3020 | 130 ms | 0.26 |
+| cherrymx-black-abs | 3020 | 99 ms | 0.39 |
+| eg-oreo | 3200 | 109 ms | 0.13 |
+| cream-travel | 3240 | 104 ms | 0.12 |
+| mxblack-travel | 3300 | 104 ms | 0.41 |
+| cherrymx-blue-pbt | 3380 | 164 ms | 0.43 |
+| cherrymx-brown-pbt | 3420 | 198 ms | 0.30 |
+| mxbrown-travel | 3440 | 130 ms | 0.28 |
+| leobog-reaper | 3480 | 81 ms | 0.42 |
+| eg-crystal-purple | 3800 | 129 ms | 0.12 |
+| mxblue-travel | 3830 | 104 ms | 0.45 |
+| cherrymx-brown-abs | 4400 | 167 ms | 0.93 |
+| cherrymx-blue-abs | 5950 | 196 ms | 0.91 |
 
-Packs differ a lot in loudness (peak 0.12 to 0.93), so adjust volume when you
+Packs differ a lot in loudness (peak 0.07 to 0.93), so adjust volume when you
 switch between them.
-
-## Custom sound packs
-
-***TODO: verify this is all correct***
-
-A pack is a folder containing a `config.json` and its audio files. The folder
-name is the pack name. mechsim reads the Mechvibes V1 (`single` and `multi`) and
-V2 (`definitions`) layouts.
-
-- Keys are numeric Linux evdev codes. Add `-up` or `_up` for a release sound.
-
-Keyboard packs go in an `audio` directory. `mechsim` uses the **first** of
-these that exists:
-
-1. next to the `mechsim` binary
-2. `../share/mechsim/` relative to the binary
-3. `/usr/local/share/mechsim/`
-4. `/usr/share/mechsim/`
-
-To use a different directory, set `MECHSIM_AUDIO_DIR`. Set them wherever you
-run `mechsim`, including keybinds and autostart.
 
 ## Troubleshooting
 

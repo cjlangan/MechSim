@@ -22,6 +22,9 @@ keyprobe: $(SRC_DIR)/keyprobe.c
 bench: $(BIN) keyprobe
 	python3 $(SRC_DIR)/bench.py
 
+analysis:
+	python3 $(SRC_DIR)/sound_analysis.py audio/*
+
 install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
 	install -d $(DESTDIR)$(PREFIX)/share/mechsim
