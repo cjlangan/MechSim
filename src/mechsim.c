@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -12,12 +13,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <linux/input.h>
 
 #include <pulse/simple.h>
@@ -349,8 +352,10 @@ static char *find_data_dir(const char *env, const char *leaf)
 		format("/usr/share/mechsim/%s", leaf),
 	};
 	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-		if (is_dir(dirs[i]))
-			return dirs[i];
+		if (is_dir(dirs[i])) {
+			char *tidy = realpath(dirs[i], NULL);	/* no "bin/../share" */
+			return tidy ? tidy : dirs[i];
+		}
 	return dirs[0];
 }
 
@@ -390,10 +395,17 @@ static void init_runtime_paths(void)
 	free(dir);
 }
 
+/* Hidden names are reserved; the rest must be safe to store in the config. */
+static int valid_pack_name(const char *name)
+{
+	return *name && name[0] != '.' && !strpbrk(name, "/\"\n") &&
+	       strlen(name) < NAME_LEN;
+}
+
 /* A pack is a directory holding a config.json. */
 static int pack_exists(const char *dir, const char *name)
 {
-	if (!*name || name[0] == '.' || strpbrk(name, "/\"\n"))
+	if (!valid_pack_name(name))
 		return 0;
 	char *cfg = format("%s/%s/config.json", dir, name);
 	int ok = access(cfg, R_OK) == 0;
@@ -566,6 +578,12 @@ static int key_name_to_code(const char *k, int *is_release)
 		{ "MouseWheelDown",  CODE_WHEEL_DOWN },
 		{ "MouseWheelLeft",  CODE_WHEEL_LEFT },
 		{ "MouseWheelRight", CODE_WHEEL_RIGHT },
+		{ "WheelUp",         CODE_WHEEL_UP },
+		{ "WheelDown",       CODE_WHEEL_DOWN },
+		{ "WheelLeft",       CODE_WHEEL_LEFT },
+		{ "WheelRight",      CODE_WHEEL_RIGHT },
+		{ "Button4",         BTN_SIDE },
+		{ "Button5",         BTN_EXTRA },
 		{ "KeyA", KEY_A }, { "KeyB", KEY_B }, { "KeyC", KEY_C },
 		{ "KeyD", KEY_D }, { "KeyE", KEY_E }, { "KeyF", KEY_F },
 		{ "KeyG", KEY_G }, { "KeyH", KEY_H }, { "KeyI", KEY_I },
@@ -1583,6 +1601,165 @@ static int cmd_mousepack(config_t *c, const char *name)
 	return apply(c, keys, "mouse pack", c->mousepack[0] ? c->mousepack : "none (borrowed)");
 }
 
+/* ------------------------------------------------------------------ install */
+
+/* Packs hold only plain files, readable by everyone. Anything else (a symlink
+ * could point anywhere) rejects the whole archive. */
+static int tidy_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+	(void)ftw;
+	if (type == FTW_D)
+		return chmod(path, 0755);
+	if (type == FTW_F && S_ISREG(st->st_mode))
+		return chmod(path, 0644);
+	fprintf(stderr, "mechsim: archive contains a link or special file\n");
+	return -1;
+}
+
+static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+	(void)st;
+	(void)type;
+	(void)ftw;
+	remove(path);
+	return 0;
+}
+
+/* Returns unzip's exit status, 127 if it is not installed, or -1. */
+static int run_unzip(int zip, const char *dir)
+{
+	/* Passing the open file avoids unzip treating the name as a wildcard
+	 * or an option. */
+	char *archive = format("/proc/self/fd/%d", zip);
+	fflush(NULL);
+	pid_t pid = fork();
+	if (pid == 0) {
+		execlp("unzip", "unzip", "-q", "-o", archive, "-d", dir, (char *)NULL);
+		_exit(127);
+	}
+	free(archive);
+	int status;
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+		return -1;
+	return WEXITSTATUS(status);
+}
+
+/* Add a zipped pack to the audio directory. The zip may hold the pack's files
+ * at the top level or inside one folder. Existing packs are never replaced. */
+static int cmd_install(const char *zip, const char *name)
+{
+	int fd = open(zip, O_RDONLY);
+	if (fd < 0) {
+		fprintf(stderr, "mechsim: cannot open %s: %s\n", zip, strerror(errno));
+		return 1;
+	}
+
+	/* Unpack beside the other packs so the final rename is atomic. The
+	 * leading dot hides the staging directory from pack listings. */
+	char *stage = format("%s/.install-XXXXXX", g_audio_dir);
+	if (!mkdtemp(stage)) {
+		int denied = errno == EACCES || errno == EPERM;
+		fprintf(stderr, "mechsim: cannot write to %s: %s\n", g_audio_dir, strerror(errno));
+		if (denied)
+			fprintf(stderr, "run the same command with sudo\n");
+		free(stage);
+		close(fd);
+		return 1;
+	}
+
+	int rc = 1;
+	char *unpacked = format("%s/.unpacked", stage);
+	char *config = format("%s/config.json", unpacked);
+	char *root = NULL, *staged = NULL, *dest = NULL;
+	char fallback[NAME_LEN];
+
+	int status = run_unzip(fd, unpacked);
+	if (status == 127) {
+		fprintf(stderr, "mechsim: please install \"unzip\" first\n");
+		goto done;
+	}
+	/* 1 means unzip only had warnings, such as Windows path separators. */
+	if (status != 0 && status != 1) {
+		fprintf(stderr, "mechsim: could not extract %s\n", zip);
+		goto done;
+	}
+	if (nftw(unpacked, tidy_entry, 16, FTW_PHYS) != 0) {
+		fprintf(stderr, "mechsim: %s was not installed\n", zip);
+		goto done;
+	}
+
+	/* Find the pack, and name it after its folder or else the zip file. */
+	if (access(config, R_OK) == 0) {
+		const char *base = strrchr(zip, '/');
+		base = base ? base + 1 : zip;
+		size_t len = strlen(base);
+		if (len > 4 && strcasecmp(base + len - 4, ".zip") == 0)
+			len -= 4;
+		snprintf(fallback, sizeof(fallback), "%.*s", (int)len, base);
+		root = format("%s", unpacked);
+	} else {
+		char **found;
+		if (find_packs(unpacked, &found) != 1) {
+			fprintf(stderr, "mechsim: expected one config.json, at the top of the zip "
+				"or inside a single folder\n");
+			goto done;
+		}
+		snprintf(fallback, sizeof(fallback), "%s", found[0]);
+		root = path_join(unpacked, found[0]);
+	}
+	if (!name)
+		name = fallback;
+
+	if (!valid_pack_name(name)) {
+		fprintf(stderr, "mechsim: invalid pack name: %s\n"
+			"choose one with: mechsim install FILE.zip NAME\n", name);
+		goto done;
+	}
+	dest = path_join(g_audio_dir, name);
+	struct stat st;
+	if (lstat(dest, &st) == 0) {
+		fprintf(stderr, "mechsim: '%s' already exists in %s\n"
+			"choose another name: mechsim install FILE.zip NAME\n", name, g_audio_dir);
+		goto done;
+	}
+
+	/* Make sure it actually loads before it appears in the pack list. */
+	staged = path_join(stage, name);
+	if (rename(root, staged) != 0) {
+		perror("mechsim: rename");
+		goto done;
+	}
+	config_t check = { .mouse = 0 };
+	snprintf(check.pack, sizeof(check.pack), "%s", name);
+	char *audio_dir = g_audio_dir;
+	g_audio_dir = stage;
+	int loaded = load_sounds(&check);
+	g_audio_dir = audio_dir;
+	if (loaded != 0) {
+		fprintf(stderr, "mechsim: %s was not installed\n", zip);
+		goto done;
+	}
+
+	if (rename(staged, dest) != 0) {
+		fprintf(stderr, "mechsim: cannot create %s: %s\n", dest, strerror(errno));
+		goto done;
+	}
+	printf("installed '%s' in %s\nuse it with: mechsim pack \"%s\"\n", name, g_audio_dir, name);
+	rc = 0;
+done:
+	nftw(stage, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+	free(dest);
+	free(staged);
+	free(root);
+	free(config);
+	free(unpacked);
+	free(stage);
+	close(fd);
+	return rc;
+}
+
+/* --------------------------------------------------------------------- main */
+
 static void usage(FILE *out)
 {
 	fprintf(out,
@@ -1597,6 +1774,7 @@ static void usage(FILE *out)
 		"  vol [N]               show or set the volume, 0-100\n"
 		"  mouse [on|off|toggle] show or set click and wheel sounds\n"
 		"  mousepack [NAME|none] show or set the pack used for clicks\n"
+		"  install ZIP [NAME]    add a zipped sound pack (short: i)\n"
 		"  help, -h, --help      show this help\n\n"
 		"Config: %s\n"
 		"  PACK, MOUSEPACK, VOLUME, MOUSE, NOTIFY\n"
@@ -1637,6 +1815,14 @@ int main(int argc, char **argv)
 	if (one_of(cmd, help)) {
 		usage(stdout);
 		return 0;
+	}
+	/* Often run under sudo, so it must not touch the runtime directory. */
+	if (!strcmp(cmd, "install") || !strcmp(cmd, "i")) {
+		if (argc < 3 || argc > 4) {
+			fprintf(stderr, "usage: mechsim install FILE.zip [NAME]\n");
+			return 2;
+		}
+		return cmd_install(argv[2], argv[3]);
 	}
 	int takes_arg = one_of(cmd, with_arg);
 	if ((!takes_arg && !one_of(cmd, plain)) || argc > 2 + takes_arg) {
