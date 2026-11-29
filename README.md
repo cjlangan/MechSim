@@ -145,9 +145,9 @@ Desktop notifications are sent with `notify-send` when it is installed.
 ## Available Sounds
 
 All 20 packs, ordered from deep thock to sharp click. The numbers are measured
-with `sox stat` on a real click from each pack, not guessed from the names.
-**bright Hz** is rough spectral frequency, **peak** is amplitude, so you can
-compare loudness without turning the volume up and down.
+with `sox stat` on a real click from each pack. **bright Hz** is rough spectral
+frequency, **peak** is amplitude, so you can compare loudness without turning
+the volume up and down.
 
 | pack | bright Hz | length | peak |
 |---|---:|---:|---|
