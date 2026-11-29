@@ -9,14 +9,14 @@ typedef enum { MJ_NULL, MJ_BOOL, MJ_NUM, MJ_STR, MJ_ARR, MJ_OBJ } mj_type;
 
 typedef struct mj_val mj_val;
 struct mj_val {
-	mj_type type;
-	double num;
-	int boolean;
-	char *str;
-	/* array + object payload */
-	size_t n;
-	char **keys;      /* objects only */
-	mj_val **items;   /* array elements, or object values */
+    mj_type type;
+    double num;
+    int boolean;
+    char *str;
+    /* array + object payload */
+    size_t n;
+    char **keys;      /* objects only */
+    mj_val **items;   /* array elements, or object values */
 };
 
 mj_val *mj_parse(const char *text);
