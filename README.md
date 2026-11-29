@@ -25,7 +25,6 @@ https://github.com/user-attachments/assets/622ff7b3-11c9-4f51-be4d-5f19565adbf5
   terminal back.
 - **Remembers your settings** in a config file.
 - **Low latency, no sudo.** A keystroke reaches the speaker in about 10 ms.
-- **Mouse sounds** for clicks and the wheel, with optional separate mouse packs.
 
 ## Quick Usage Guide
 
@@ -81,13 +80,11 @@ Run `mechsim` as your normal user, not with `sudo`. Note that membership in the
 | `pack [NAME]` | show or switch the sound pack |
 | `next`, `prev` | cycle through sound packs, skipping any that fail to load |
 | `vol [N]`, `volume [N]` | show or set the volume, 0-100 |
-| `mouse [on\|off\|toggle]` | show or set click and wheel sounds |
-| `mousepack [NAME\|none]` | show or set the pack used for clicks |
 | `help`, `-h`, `--help` | show help, including the paths in use |
 
 Running `mechsim` with no command also shows the help.
 
-Changes made with `pack`, `next`, `prev`, `vol`, `mouse` and `mousepack` are
+Changes made with `pack`, `next`, `prev`, and `vol`, are
 saved to your config. If the player is on, it restarts to apply them. If it is
 off, they apply the next time you turn it on.
 
@@ -95,7 +92,7 @@ off, they apply the next time you turn it on.
 $ mechsim on
 on (eg-oreo, 50%) pid 4213
 $ mechsim status
-on (pid 4213, pack eg-oreo, mouse borrowed, volume 50%)
+on (pid 4213, pack eg-oreo, volume 50%)
 ```
 
 ## Configuration
@@ -106,18 +103,14 @@ created the first time you turn the player on or change a setting.
 
 ```bash
 PACK=eg-oreo
-MOUSEPACK=""
 VOLUME=50
-MOUSE=1
 NOTIFY=1
 ```
 
 | key | default | meaning |
 |---|---|---|
 | `PACK` | `eg-oreo` | keyboard sound pack |
-| `MOUSEPACK` | empty | pack for mouse sounds; empty borrows from the keyboard pack |
 | `VOLUME` | `50` | 0-100 |
-| `MOUSE` | `1` | `0` turns off click and wheel sounds |
 | `NOTIFY` | `1` | `0` turns off desktop notifications |
 
 After editing the file by hand, run `mechsim rest`. The file is read as plain
@@ -187,20 +180,17 @@ name is the pack name. mechsim reads the Mechvibes V1 (`single` and `multi`) and
 V2 (`definitions`) layouts.
 
 - Keys are numeric Linux evdev codes. Add `-up` or `_up` for a release sound.
-- Mouse entries can use `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseSide`,
-  `MouseExtra`, `MouseWheelUp`, `MouseWheelDown`, `MouseWheelLeft` or
-  `MouseWheelRight`.
 
-Keyboard packs go in an `audio` directory and mouse packs in a `mousepacks`
-directory. For each, mechsim uses the **first** of these that exists:
+Keyboard packs go in an `audio` directory. `mechsim` uses the **first** of
+these that exists:
 
 1. next to the `mechsim` binary
 2. `../share/mechsim/` relative to the binary
 3. `/usr/local/share/mechsim/`
 4. `/usr/share/mechsim/`
 
-To use a different directory, set `MECHSIM_AUDIO_DIR` or `MECHSIM_MOUSE_DIR`.
-Set them wherever you run `mechsim`, including keybinds and autostart.
+To use a different directory, set `MECHSIM_AUDIO_DIR`. Set them wherever you
+run `mechsim`, including keybinds and autostart.
 
 ## Troubleshooting
 

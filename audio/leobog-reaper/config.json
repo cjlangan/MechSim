@@ -1,6 +1,6 @@
 {
   "config_version": "2",
-  "name": "LEOBOG Hi75 (Reaper Switches)",
+  "name": "LEOBOG Reaper",
   "author": "Dimitri Bouriez",
   "description": "EPOMAKER x LEOBOG Hi75 mechanical keyboard with custom LEOBOG Reaper switches. Includes distinct soft/medium/hard key variants, a dedicated spacebar sound, and rotary knob clicks for Escape/PrintScreen/Pause, with separate press and release audio timings.\r\n\r\nOriginal audio recorded by Josh Comeau in an acoustically-treated room (Zoom H4, 48kHz stereo) from the open-source button-sounds v1.0.0 library (https://buttons.joshwcomeau.com), released under the MIT License.\r\nAdapted and packaged for Mechvibes by Dimitri Bouriez (https://dimitri-bouriez.fr).",
   "version": "1",

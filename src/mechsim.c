@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,15 +30,16 @@
 
 #include "minijson.h"
 
+/* Separate mouse sound packs are not supported yet. The code is kept here,
+ * compiled out. */
+#ifndef MOUSEPACKS
+#define MOUSEPACKS 0
+#endif
+
 #define OUT_RATE      48000
 #define OUT_CH        2
-/* One mix period. 960 frames = 20 ms at 48 kHz.
- *
- * This is a *maximum* chunk, not a latency floor: a keystroke starts a fresh
- * period with the click at sample 0, so it is not delayed by the period size.
- * Larger periods just mean fewer wake-ups and writes per keystroke, which is
- * why this is the cheapest setting measured (5.3 ms CPU/key against 10 ms at
- * 120 frames) without changing latency. */
+/* Largest chunk mixed per write: 960 frames is 20 ms. It does not delay a key
+ * press, which starts a new period, and longer periods cost less CPU. */
 #ifndef PERIOD_FRAMES
 #define PERIOD_FRAMES 960
 #endif
@@ -48,15 +50,15 @@
 #define MAX_CACHE     512
 #define NAME_LEN      256
 
-/* Wheel clicks have no evdev key code of their own; give them synthetic ones
- * well above the real BTN_* range so a pack can map them numerically. */
+/* Wheel ticks have no evdev key code, so they get synthetic ones above the
+ * BTN_* range that packs can refer to. */
 #define CODE_WHEEL_UP    1001
 #define CODE_WHEEL_DOWN  1002
 #define CODE_WHEEL_LEFT  1003
 #define CODE_WHEEL_RIGHT 1004
 
-/* A view of PCM data at OUT_RATE. frames == 0 means "no sound". Sample data is
- * never freed: it lives exactly as long as the process. */
+/* A view of PCM data at OUT_RATE; frames == 0 means "no sound". Sample data is
+ * shared between views and lives as long as the process. */
 typedef struct {
 	const int16_t *data;
 	size_t frames;
@@ -70,7 +72,9 @@ typedef struct {
 
 typedef struct {
 	char pack[NAME_LEN];
+#if MOUSEPACKS
 	char mousepack[NAME_LEN];	/* empty: borrow clicks from the keyboard pack */
+#endif
 	int volume;
 	int mouse;
 	int notify;
@@ -81,7 +85,9 @@ static char *g_state_path;	/* locked by the running player; holds its settings *
 static char *g_lock_path;	/* serialises commands that change state */
 static char *g_log_path;
 static char *g_audio_dir;
+#if MOUSEPACKS
 static char *g_mouse_dir;
+#endif
 static int g_cmd_lock = -1;
 
 /* ---------------------------------------------------------------- utilities */
@@ -126,10 +132,25 @@ static int is_dir(const char *path)
 
 /* ------------------------------------------------------------------- config */
 
-enum { CF_PACK, CF_MOUSEPACK, CF_VOLUME, CF_MOUSE, CF_NOTIFY, CF_COUNT };
+enum {
+	CF_PACK,
+#if MOUSEPACKS
+	CF_MOUSEPACK,
+#endif
+	CF_VOLUME,
+	CF_MOUSE,
+	CF_NOTIFY,
+	CF_COUNT
+};
 
 static const char *const CF_NAMES[CF_COUNT] = {
-	"PACK", "MOUSEPACK", "VOLUME", "MOUSE", "NOTIFY"
+	[CF_PACK] = "PACK",
+#if MOUSEPACKS
+	[CF_MOUSEPACK] = "MOUSEPACK",
+#endif
+	[CF_VOLUME] = "VOLUME",
+	[CF_MOUSE] = "MOUSE",
+	[CF_NOTIFY] = "NOTIFY",
 };
 
 static const char DEFAULT_CONFIG[] =
@@ -138,8 +159,10 @@ static const char DEFAULT_CONFIG[] =
 	"\n"
 	"# Keyboard sound pack (see \"mechsim packs\").\n"
 	"PACK=eg-oreo\n"
+#if MOUSEPACKS
 	"# Separate pack for mouse clicks. Empty borrows from the keyboard pack.\n"
 	"MOUSEPACK=\"\"\n"
+#endif
 	"# 0-100\n"
 	"VOLUME=50\n"
 	"# 0 ignores mouse buttons and the wheel.\n"
@@ -177,8 +200,16 @@ static int parse_bool(const char *s)
 	return strcmp(s, "0") && strcmp(s, "off") && strcmp(s, "no") && strcmp(s, "false");
 }
 
-/* The file is parsed, never executed, but accepts the shell-style quoting and
- * trailing comments that existing config files use. */
+/* Copy a setting's value, dropping shell-style quotes or a trailing comment. */
+static void copy_value(char *dst, size_t size, const char *raw)
+{
+	int quoted = *raw == '"' || *raw == '\'';
+	const char closing[] = { *raw, '\n', 0 };
+	size_t n = strcspn(raw + quoted, quoted ? closing : " \t\r\n");
+	snprintf(dst, size, "%.*s", (int)n, raw + quoted);
+}
+
+/* The file is parsed, never executed. */
 static void read_settings(FILE *f, config_t *c)
 {
 	char *line = NULL;
@@ -191,19 +222,18 @@ static void read_settings(FILE *f, config_t *c)
 			continue;
 
 		char val[NAME_LEN];
-		int quoted = *raw == '"' || *raw == '\'';
-		const char closing[] = { *raw, '\n', 0 };
-		size_t n = strcspn(raw + quoted, quoted ? closing : " \t\r\n");
-		snprintf(val, sizeof(val), "%.*s", (int)n, raw + quoted);
+		copy_value(val, sizeof(val), raw);
 
 		switch (key) {
 		case CF_PACK:
 			if (*val)
 				snprintf(c->pack, sizeof(c->pack), "%s", val);
 			break;
+#if MOUSEPACKS
 		case CF_MOUSEPACK:
 			snprintf(c->mousepack, sizeof(c->mousepack), "%s", val);
 			break;
+#endif
 		case CF_VOLUME: {
 			int v = parse_volume(val);
 			if (v < 0)
@@ -234,16 +264,27 @@ static config_t load_config(void)
 	return c;
 }
 
+/* One "KEY=value" line, quoting strings that need it. */
 static char *format_setting(const config_t *c, int key)
 {
-	if (key == CF_PACK || key == CF_MOUSEPACK) {
-		const char *v = key == CF_PACK ? c->pack : c->mousepack;
-		int plain = *v && !v[strspn(v, "abcdefghijklmnopqrstuvwxyz"
-				"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+")];
-		return format(plain ? "%s=%s\n" : "%s=\"%s\"\n", CF_NAMES[key], v);
+	const char *text = NULL;
+	int number = 0;
+
+	switch (key) {
+	case CF_PACK:		text = c->pack; break;
+#if MOUSEPACKS
+	case CF_MOUSEPACK:	text = c->mousepack; break;
+#endif
+	case CF_VOLUME:		number = c->volume; break;
+	case CF_MOUSE:		number = c->mouse; break;
+	case CF_NOTIFY:		number = c->notify; break;
 	}
-	int v = key == CF_VOLUME ? c->volume : key == CF_MOUSE ? c->mouse : c->notify;
-	return format("%s=%d\n", CF_NAMES[key], v);
+	if (!text)
+		return format("%s=%d\n", CF_NAMES[key], number);
+
+	int plain = *text && !text[strspn(text, "abcdefghijklmnopqrstuvwxyz"
+			"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+")];
+	return format(plain ? "%s=%s\n" : "%s=\"%s\"\n", CF_NAMES[key], text);
 }
 
 /* Write a commented default config if there is none yet. */
@@ -371,7 +412,9 @@ static void init_paths(void)
 		die("HOME is not set");
 
 	g_audio_dir = find_data_dir("MECHSIM_AUDIO_DIR", "audio");
+#if MOUSEPACKS
 	g_mouse_dir = find_data_dir("MECHSIM_MOUSE_DIR", "mousepacks");
+#endif
 }
 
 static void init_runtime_paths(void)
@@ -544,8 +587,7 @@ static sample_t load_cached(const char *dir, const char *file)
 		}
 	}
 	sample_t s = load_file(path);
-	/* Sound packs in the wild reference files they do not ship; that is a
-	 * pack defect, not a fatal error. */
+	/* Some packs refer to files they do not ship, which is not fatal. */
 	if (!s.frames)
 		g_missing++;
 	if (s.frames && n < MAX_CACHE) {
@@ -563,84 +605,92 @@ static int is_mouse(int code)
 	       (code >= CODE_WHEEL_UP && code <= CODE_WHEEL_RIGHT);
 }
 
-/* Pack keys are numeric evdev codes (MechVibes V1) or names (V2 packs use the
- * web KeyboardEvent.code names), either one optionally suffixed "-up" or "_up"
- * for the release sound. */
-static int key_name_to_code(const char *k, int *is_release)
+/* Key names accepted in packs besides numeric evdev codes: the web
+ * KeyboardEvent.code names, plus names for mouse buttons and the wheel. */
+static const struct {
+	const char *name;
+	int code;
+} KEY_NAMES[] = {
+	/* Mouse. The shorter wheel and button names come from the V2 pack format. */
+	{ "MouseLeft", BTN_LEFT },               { "MouseRight", BTN_RIGHT },
+	{ "MouseMiddle", BTN_MIDDLE },           { "MouseSide", BTN_SIDE },
+	{ "MouseExtra", BTN_EXTRA },             { "Button4", BTN_SIDE },
+	{ "Button5", BTN_EXTRA },                { "MouseWheelUp", CODE_WHEEL_UP },
+	{ "MouseWheelDown", CODE_WHEEL_DOWN },   { "MouseWheelLeft", CODE_WHEEL_LEFT },
+	{ "MouseWheelRight", CODE_WHEEL_RIGHT }, { "WheelUp", CODE_WHEEL_UP },
+	{ "WheelDown", CODE_WHEEL_DOWN },        { "WheelLeft", CODE_WHEEL_LEFT },
+	{ "WheelRight", CODE_WHEEL_RIGHT },
+	/* Letters */
+	{ "KeyA", KEY_A }, { "KeyB", KEY_B }, { "KeyC", KEY_C },
+	{ "KeyD", KEY_D }, { "KeyE", KEY_E }, { "KeyF", KEY_F },
+	{ "KeyG", KEY_G }, { "KeyH", KEY_H }, { "KeyI", KEY_I },
+	{ "KeyJ", KEY_J }, { "KeyK", KEY_K }, { "KeyL", KEY_L },
+	{ "KeyM", KEY_M }, { "KeyN", KEY_N }, { "KeyO", KEY_O },
+	{ "KeyP", KEY_P }, { "KeyQ", KEY_Q }, { "KeyR", KEY_R },
+	{ "KeyS", KEY_S }, { "KeyT", KEY_T }, { "KeyU", KEY_U },
+	{ "KeyV", KEY_V }, { "KeyW", KEY_W }, { "KeyX", KEY_X },
+	{ "KeyY", KEY_Y }, { "KeyZ", KEY_Z },
+	/* Number row */
+	{ "Digit1", KEY_1 }, { "Digit2", KEY_2 }, { "Digit3", KEY_3 },
+	{ "Digit4", KEY_4 }, { "Digit5", KEY_5 }, { "Digit6", KEY_6 },
+	{ "Digit7", KEY_7 }, { "Digit8", KEY_8 }, { "Digit9", KEY_9 },
+	{ "Digit0", KEY_0 },
+	/* Function keys */
+	{ "F1", KEY_F1 },   { "F2", KEY_F2 },   { "F3", KEY_F3 },
+	{ "F4", KEY_F4 },   { "F5", KEY_F5 },   { "F6", KEY_F6 },
+	{ "F7", KEY_F7 },   { "F8", KEY_F8 },   { "F9", KEY_F9 },
+	{ "F10", KEY_F10 }, { "F11", KEY_F11 }, { "F12", KEY_F12 },
+	{ "F13", KEY_F13 }, { "F14", KEY_F14 }, { "F15", KEY_F15 },
+	{ "F16", KEY_F16 }, { "F17", KEY_F17 }, { "F18", KEY_F18 },
+	{ "F19", KEY_F19 }, { "F20", KEY_F20 }, { "F21", KEY_F21 },
+	{ "F22", KEY_F22 }, { "F23", KEY_F23 }, { "F24", KEY_F24 },
+	/* Punctuation */
+	{ "Backquote", KEY_GRAVE },         { "Minus", KEY_MINUS },
+	{ "Equal", KEY_EQUAL },             { "BracketLeft", KEY_LEFTBRACE },
+	{ "BracketRight", KEY_RIGHTBRACE }, { "Backslash", KEY_BACKSLASH },
+	{ "Semicolon", KEY_SEMICOLON },     { "Quote", KEY_APOSTROPHE },
+	{ "Comma", KEY_COMMA },             { "Period", KEY_DOT },
+	{ "Slash", KEY_SLASH },             { "IntlBackslash", KEY_102ND },
+	{ "IntlRo", KEY_RO },               { "IntlYen", KEY_YEN },
+	/* Editing and modifiers */
+	{ "Escape", KEY_ESC },             { "Tab", KEY_TAB },
+	{ "CapsLock", KEY_CAPSLOCK },      { "Enter", KEY_ENTER },
+	{ "Backspace", KEY_BACKSPACE },    { "Space", KEY_SPACE },
+	{ "ShiftLeft", KEY_LEFTSHIFT },    { "ShiftRight", KEY_RIGHTSHIFT },
+	{ "ControlLeft", KEY_LEFTCTRL },   { "ControlRight", KEY_RIGHTCTRL },
+	{ "AltLeft", KEY_LEFTALT },        { "AltRight", KEY_RIGHTALT },
+	{ "MetaLeft", KEY_LEFTMETA },      { "MetaRight", KEY_RIGHTMETA },
+	{ "ContextMenu", KEY_COMPOSE },    { "Fn", KEY_FN },
+	/* Navigation */
+	{ "PrintScreen", KEY_SYSRQ },     { "ScrollLock", KEY_SCROLLLOCK },
+	{ "Pause", KEY_PAUSE },           { "Insert", KEY_INSERT },
+	{ "Delete", KEY_DELETE },         { "Home", KEY_HOME },
+	{ "End", KEY_END },               { "PageUp", KEY_PAGEUP },
+	{ "PageDown", KEY_PAGEDOWN },     { "ArrowUp", KEY_UP },
+	{ "ArrowDown", KEY_DOWN },        { "ArrowLeft", KEY_LEFT },
+	{ "ArrowRight", KEY_RIGHT },
+	/* Numeric keypad */
+	{ "NumLock", KEY_NUMLOCK },           { "Numpad0", KEY_KP0 },
+	{ "Numpad1", KEY_KP1 },               { "Numpad2", KEY_KP2 },
+	{ "Numpad3", KEY_KP3 },               { "Numpad4", KEY_KP4 },
+	{ "Numpad5", KEY_KP5 },               { "Numpad6", KEY_KP6 },
+	{ "Numpad7", KEY_KP7 },               { "Numpad8", KEY_KP8 },
+	{ "Numpad9", KEY_KP9 },               { "NumpadDivide", KEY_KPSLASH },
+	{ "NumpadMultiply", KEY_KPASTERISK }, { "NumpadSubtract", KEY_KPMINUS },
+	{ "NumpadAdd", KEY_KPPLUS },          { "NumpadEnter", KEY_KPENTER },
+	{ "NumpadDecimal", KEY_KPDOT },       { "NumpadEqual", KEY_KPEQUAL },
+	{ "NumpadComma", KEY_KPCOMMA },
+	/* Media */
+	{ "AudioVolumeMute", KEY_MUTE },       { "AudioVolumeDown", KEY_VOLUMEDOWN },
+	{ "AudioVolumeUp", KEY_VOLUMEUP },
+};
+
+/* Returns the code for a pack's key name, or -1. A "-up" or "_up" suffix marks
+ * the sound for the key's release. */
+static int key_name_to_code(const char *key, int *is_release)
 {
-	static const struct { const char *name; int code; } names[] = {
-		{ "MouseLeft",       BTN_LEFT },
-		{ "MouseRight",      BTN_RIGHT },
-		{ "MouseMiddle",     BTN_MIDDLE },
-		{ "MouseSide",       BTN_SIDE },
-		{ "MouseExtra",      BTN_EXTRA },
-		{ "MouseWheelUp",    CODE_WHEEL_UP },
-		{ "MouseWheelDown",  CODE_WHEEL_DOWN },
-		{ "MouseWheelLeft",  CODE_WHEEL_LEFT },
-		{ "MouseWheelRight", CODE_WHEEL_RIGHT },
-		{ "WheelUp",         CODE_WHEEL_UP },
-		{ "WheelDown",       CODE_WHEEL_DOWN },
-		{ "WheelLeft",       CODE_WHEEL_LEFT },
-		{ "WheelRight",      CODE_WHEEL_RIGHT },
-		{ "Button4",         BTN_SIDE },
-		{ "Button5",         BTN_EXTRA },
-		{ "KeyA", KEY_A }, { "KeyB", KEY_B }, { "KeyC", KEY_C },
-		{ "KeyD", KEY_D }, { "KeyE", KEY_E }, { "KeyF", KEY_F },
-		{ "KeyG", KEY_G }, { "KeyH", KEY_H }, { "KeyI", KEY_I },
-		{ "KeyJ", KEY_J }, { "KeyK", KEY_K }, { "KeyL", KEY_L },
-		{ "KeyM", KEY_M }, { "KeyN", KEY_N }, { "KeyO", KEY_O },
-		{ "KeyP", KEY_P }, { "KeyQ", KEY_Q }, { "KeyR", KEY_R },
-		{ "KeyS", KEY_S }, { "KeyT", KEY_T }, { "KeyU", KEY_U },
-		{ "KeyV", KEY_V }, { "KeyW", KEY_W }, { "KeyX", KEY_X },
-		{ "KeyY", KEY_Y }, { "KeyZ", KEY_Z }, { "Digit1", KEY_1 },
-		{ "Digit2", KEY_2 }, { "Digit3", KEY_3 }, { "Digit4", KEY_4 },
-		{ "Digit5", KEY_5 }, { "Digit6", KEY_6 }, { "Digit7", KEY_7 },
-		{ "Digit8", KEY_8 }, { "Digit9", KEY_9 }, { "Digit0", KEY_0 },
-		{ "F1", KEY_F1 }, { "F2", KEY_F2 }, { "F3", KEY_F3 },
-		{ "F4", KEY_F4 }, { "F5", KEY_F5 }, { "F6", KEY_F6 },
-		{ "F7", KEY_F7 }, { "F8", KEY_F8 }, { "F9", KEY_F9 },
-		{ "F10", KEY_F10 }, { "F11", KEY_F11 }, { "F12", KEY_F12 },
-		{ "F13", KEY_F13 }, { "F14", KEY_F14 }, { "F15", KEY_F15 },
-		{ "F16", KEY_F16 }, { "F17", KEY_F17 }, { "F18", KEY_F18 },
-		{ "F19", KEY_F19 }, { "F20", KEY_F20 }, { "F21", KEY_F21 },
-		{ "F22", KEY_F22 }, { "F23", KEY_F23 }, { "F24", KEY_F24 },
-		{ "Escape", KEY_ESC }, { "Backquote", KEY_GRAVE },
-		{ "Minus", KEY_MINUS }, { "Equal", KEY_EQUAL },
-		{ "Backspace", KEY_BACKSPACE }, { "Tab", KEY_TAB },
-		{ "BracketLeft", KEY_LEFTBRACE }, { "BracketRight", KEY_RIGHTBRACE },
-		{ "Backslash", KEY_BACKSLASH }, { "CapsLock", KEY_CAPSLOCK },
-		{ "Semicolon", KEY_SEMICOLON }, { "Quote", KEY_APOSTROPHE },
-		{ "Enter", KEY_ENTER }, { "ShiftLeft", KEY_LEFTSHIFT },
-		{ "Comma", KEY_COMMA }, { "Period", KEY_DOT }, { "Slash", KEY_SLASH },
-		{ "ShiftRight", KEY_RIGHTSHIFT }, { "ControlLeft", KEY_LEFTCTRL },
-		{ "MetaLeft", KEY_LEFTMETA }, { "AltLeft", KEY_LEFTALT },
-		{ "Space", KEY_SPACE }, { "AltRight", KEY_RIGHTALT },
-		{ "MetaRight", KEY_RIGHTMETA }, { "ContextMenu", KEY_COMPOSE },
-		{ "ControlRight", KEY_RIGHTCTRL }, { "Fn", KEY_FN },
-		{ "IntlBackslash", KEY_102ND }, { "IntlRo", KEY_RO },
-		{ "IntlYen", KEY_YEN }, { "PrintScreen", KEY_SYSRQ },
-		{ "ScrollLock", KEY_SCROLLLOCK }, { "Pause", KEY_PAUSE },
-		{ "Insert", KEY_INSERT }, { "Home", KEY_HOME },
-		{ "PageUp", KEY_PAGEUP }, { "Delete", KEY_DELETE },
-		{ "End", KEY_END }, { "PageDown", KEY_PAGEDOWN },
-		{ "ArrowUp", KEY_UP }, { "ArrowLeft", KEY_LEFT },
-		{ "ArrowDown", KEY_DOWN }, { "ArrowRight", KEY_RIGHT },
-		{ "NumLock", KEY_NUMLOCK }, { "Numpad0", KEY_KP0 },
-		{ "Numpad1", KEY_KP1 }, { "Numpad2", KEY_KP2 },
-		{ "Numpad3", KEY_KP3 }, { "Numpad4", KEY_KP4 },
-		{ "Numpad5", KEY_KP5 }, { "Numpad6", KEY_KP6 },
-		{ "Numpad7", KEY_KP7 }, { "Numpad8", KEY_KP8 },
-		{ "Numpad9", KEY_KP9 }, { "NumpadDivide", KEY_KPSLASH },
-		{ "NumpadMultiply", KEY_KPASTERISK },
-		{ "NumpadSubtract", KEY_KPMINUS }, { "NumpadAdd", KEY_KPPLUS },
-		{ "NumpadEnter", KEY_KPENTER }, { "NumpadDecimal", KEY_KPDOT },
-		{ "NumpadEqual", KEY_KPEQUAL }, { "NumpadComma", KEY_KPCOMMA },
-		{ "AudioVolumeMute", KEY_MUTE },
-		{ "AudioVolumeDown", KEY_VOLUMEDOWN },
-		{ "AudioVolumeUp", KEY_VOLUMEUP },
-	};
 	char base[64];
-	snprintf(base, sizeof(base), "%s", k);
+	snprintf(base, sizeof(base), "%s", key);
 
 	size_t len = strlen(base);
 	*is_release = len > 3 && (strcmp(base + len - 3, "-up") == 0 ||
@@ -648,11 +698,11 @@ static int key_name_to_code(const char *k, int *is_release)
 	if (*is_release)
 		base[len - 3] = 0;
 
-	if (base[0] >= '0' && base[0] <= '9')
+	if (isdigit((unsigned char)base[0]))
 		return atoi(base);
-	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-		if (strcmp(base, names[i].name) == 0)
-			return names[i].code;
+	for (size_t i = 0; i < sizeof(KEY_NAMES) / sizeof(KEY_NAMES[0]); i++)
+		if (strcmp(base, KEY_NAMES[i].name) == 0)
+			return KEY_NAMES[i].code;
 	return -1;
 }
 
@@ -710,8 +760,8 @@ static void load_generic(const char *dir, const char *pattern)
 	}
 }
 
-/* MechVibes V2 (definitions with timing pairs), used by the mouse pack format.
- * Timing is [[press_start, press_end]] with an optional second release pair. */
+/* MechVibes V2: "definitions" of [start, end] times in milliseconds, with an
+ * optional second pair for the release. */
 static void load_v2(const char *dir, mj_val *root, int mouse_only)
 {
 	const char *audio = mj_str(mj_get(root, "audio_file"));
@@ -754,8 +804,8 @@ static void load_v2(const char *dir, mj_val *root, int mouse_only)
 			n_unknown, unknown);
 }
 
-/* MechVibes V1: "multi" maps each key to a file, "single" to [start, length]
- * within one file. With mouse_only, keyboard entries are left untouched. */
+/* MechVibes V1: "multi" packs map each key to a file, "single" packs to a
+ * [start, length] slice of one file. With mouse_only, only mouse entries load. */
 static int load_v1(const char *dir, mj_val *root, int mouse_only)
 {
 	const char *type = mj_str(mj_get(root, "key_define_type"));
@@ -862,8 +912,7 @@ static void pick_mouse_fallback(void)
 		g_mouse_release = g_generic_release;
 }
 
-/* Load everything c asks for. A broken mouse pack is dropped from c with a
- * warning; a broken keyboard pack is an error. */
+/* Load the sounds c asks for. Does nothing once a load has succeeded. */
 static int load_sounds(config_t *c)
 {
 	if (g_loaded)
@@ -891,6 +940,8 @@ static int load_sounds(config_t *c)
 		return -1;
 	}
 
+#if MOUSEPACKS
+	/* A broken mouse pack is dropped with a warning. */
 	if (c->mouse && c->mousepack[0] &&
 	    (!pack_exists(g_mouse_dir, c->mousepack) ||
 	     load_pack(g_mouse_dir, c->mousepack, 1) != 0)) {
@@ -898,6 +949,7 @@ static int load_sounds(config_t *c)
 			c->mousepack, c->pack);
 		c->mousepack[0] = 0;
 	}
+#endif
 	pick_mouse_fallback();
 
 	if (g_missing)
@@ -1005,18 +1057,9 @@ static void *audio_thread(void *arg)
 	static float mix[PERIOD_FRAMES * OUT_CH];
 	static int16_t out[PERIOD_FRAMES * OUT_CH];
 
-	/* Deliberately do NOT keep the sink topped up with silence.
-	 *
-	 * Latency here is dominated by how much audio is already queued ahead
-	 * of the click: anything sitting in the buffer must play out before the
-	 * click is heard. A free-running writer parks a full buffer of silence
-	 * between the keystroke and the sound, which measured ~25 ms no matter
-	 * how the period was tuned. Writing only while a voice is active keeps
-	 * the queue near-empty, so a press reaches the speaker in ~10 ms.
-	 *
-	 * The trade is that the stream goes idle between keystrokes. That is
-	 * fine: the sink suspends, and the write that carries the first click
-	 * of a burst wakes it up. */
+	/* Write only while a voice is active. Keeping the stream topped up with
+	 * silence would queue a full buffer ahead of every click, adding latency
+	 * (about 25 ms against about 10 ms when measured). */
 	for (;;) {
 		pthread_mutex_lock(&g_mix_lock);
 		while (!mix_period(mix))
@@ -1052,16 +1095,19 @@ static void *audio_thread(void *arg)
 
 /* -------------------------------------------------------------------- input */
 
-static struct pollfd g_fds[1 + MAX_DEVICES];	/* [0] watches /dev/input */
-static int g_event_num[1 + MAX_DEVICES];
-static int g_is_keyboard[1 + MAX_DEVICES];
+/* g_fds[0] watches /dev/input; every later entry is an input device, described
+ * by the same index in g_devices. */
+static struct pollfd g_fds[1 + MAX_DEVICES];
+static struct {
+	int num;	/* N in /dev/input/eventN */
+	int is_keyboard;
+} g_devices[1 + MAX_DEVICES];
 static nfds_t g_nfds = 1;
 static int g_mouse_on;
 static int g_logging;
 
-/* A device worth reading: anything that reports letter keys, or (with mouse
- * sounds on) a mouse button or a wheel. Mice report BTN_LEFT and no letter keys
- * at all, so a keyboard-only test would skip them entirely. */
+/* A device worth reading: a keyboard, or with mouse sounds on, anything with
+ * mouse buttons or a wheel. */
 static int device_wanted(int fd, int *is_keyboard)
 {
 	uint8_t key[(KEY_CNT + 7) / 8] = { 0 };
@@ -1086,7 +1132,7 @@ static void log_device(nfds_t i)
 {
 	char name[128] = "";
 	ioctl(g_fds[i].fd, EVIOCGNAME(sizeof(name) - 1), name);
-	printf("capturing event%d (%s)\n", g_event_num[i], name);
+	printf("capturing event%d (%s)\n", g_devices[i].num, name);
 	fflush(stdout);
 }
 
@@ -1103,7 +1149,7 @@ static void scan_devices(void)
 		if (sscanf(ent->d_name, "event%d", &num) != 1)
 			continue;
 		nfds_t i = 1;
-		while (i < g_nfds && g_event_num[i] != num)
+		while (i < g_nfds && g_devices[i].num != num)
 			i++;
 		if (i < g_nfds)
 			continue;
@@ -1119,8 +1165,8 @@ static void scan_devices(void)
 			continue;
 		}
 		g_fds[g_nfds] = (struct pollfd){ .fd = fd, .events = POLLIN };
-		g_event_num[g_nfds] = num;
-		g_is_keyboard[g_nfds] = keyboard;
+		g_devices[g_nfds].num = num;
+		g_devices[g_nfds].is_keyboard = keyboard;
 		if (g_logging)
 			log_device(g_nfds);
 		g_nfds++;
@@ -1142,13 +1188,12 @@ static int open_input(int mouse)
 	}
 	g_fds[0] = (struct pollfd){ .fd = watch, .events = POLLIN };
 
-	/* Give a Bluetooth or late-enumerating keyboard a moment, then fail
-	 * loudly: a player that runs but captures nothing looks identical to a
-	 * broken one. */
+	/* Allow a late keyboard, such as a Bluetooth one, a moment to appear.
+	 * Without any, fail rather than run silently. */
 	for (int tries = 0; tries <= 10; tries++) {
 		scan_devices();
 		for (nfds_t i = 1; i < g_nfds; i++)
-			if (g_is_keyboard[i])
+			if (g_devices[i].is_keyboard)
 				return 0;
 		usleep(200 * 1000);
 	}
@@ -1216,13 +1261,12 @@ static void input_loop(void)
 			if (g_fds[i].revents & POLLIN)
 				read_events(g_fds[i].fd);
 			if (g_fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-				printf("event%d went away\n", g_event_num[i]);
+				printf("event%d went away\n", g_devices[i].num);
 				fflush(stdout);
 				close(g_fds[i].fd);
 				g_nfds--;
 				g_fds[i] = g_fds[g_nfds];
-				g_event_num[i] = g_event_num[g_nfds];
-				g_is_keyboard[i] = g_is_keyboard[g_nfds];
+				g_devices[i] = g_devices[g_nfds];
 			}
 		}
 
@@ -1420,7 +1464,11 @@ static int start_player(const config_t *c)
 
 static const char *mouse_label(const config_t *c)
 {
-	return !c->mouse ? "off" : c->mousepack[0] ? c->mousepack : "borrowed";
+#if MOUSEPACKS
+	if (c->mouse)
+		return c->mousepack[0] ? c->mousepack : "borrowed";
+#endif
+	return c->mouse ? "on" : "off";
 }
 
 static int turn_on(config_t *c)
@@ -1474,21 +1522,47 @@ static int apply(config_t *c, unsigned keys, const char *what, const char *value
 	return stop_player() == 0 ? start_player(c) : 1;
 }
 
-static int cmd_status(void)
+static int cmd_on(config_t *c, char **args)
 {
-	config_t c;
-	pid_t pid = player_pid(&c);
+	(void)args;
+	return turn_on(c);
+}
+
+static int cmd_off(config_t *c, char **args)
+{
+	(void)args;
+	return turn_off(c);
+}
+
+static int cmd_toggle(config_t *c, char **args)
+{
+	(void)args;
+	return player_pid(NULL) ? turn_off(c) : turn_on(c);
+}
+
+static int cmd_restart(config_t *c, char **args)
+{
+	(void)args;
+	return restart(c);
+}
+
+/* Reports the settings the player is running with, not those in the config. */
+static int cmd_status(config_t *c, char **args)
+{
+	(void)args;
+	pid_t pid = player_pid(c);
 	if (!pid) {
 		puts("off");
 		return 1;
 	}
 	printf("on (pid %d, pack %s, mouse %s, volume %d%%)\n",
-	       (int)pid, c.pack, mouse_label(&c), c.volume);
+	       (int)pid, c->pack, mouse_label(c), c->volume);
 	return 0;
 }
 
-static int cmd_packs(const config_t *c)
+static int cmd_packs(config_t *c, char **args)
 {
+	(void)args;
 	config_t running;
 	int on = player_pid(&running) != 0;
 	if (!print_packs(stdout, g_audio_dir, c->pack, on ? running.pack : NULL))
@@ -1498,15 +1572,15 @@ static int cmd_packs(const config_t *c)
 	return 0;
 }
 
-static int cmd_pack(config_t *c, const char *name)
+static int cmd_pack(config_t *c, char **args)
 {
-	if (!name) {
+	if (!args[0]) {
 		printf("current: %s\n\n", c->pack);
-		cmd_packs(c);
+		cmd_packs(c, args);
 		puts("\nusage: mechsim pack NAME");
 		return 0;
 	}
-	snprintf(c->pack, sizeof(c->pack), "%s", name);
+	snprintf(c->pack, sizeof(c->pack), "%s", args[0]);
 	/* Loading also validates the pack, even while the player is off. */
 	if (load_sounds(c) != 0)
 		return 1;
@@ -1514,7 +1588,7 @@ static int cmd_pack(config_t *c, const char *name)
 }
 
 /* next (step 1) or prev (step -1), skipping packs that fail to load. */
-static int cmd_cycle(config_t *c, int step)
+static int cycle_pack(config_t *c, int step)
 {
 	char **names;
 	int n = (int)find_packs(g_audio_dir, &names);
@@ -1533,13 +1607,25 @@ static int cmd_cycle(config_t *c, int step)
 	return 1;
 }
 
-static int cmd_volume(config_t *c, const char *arg)
+static int cmd_next(config_t *c, char **args)
 {
-	if (!arg) {
+	(void)args;
+	return cycle_pack(c, 1);
+}
+
+static int cmd_prev(config_t *c, char **args)
+{
+	(void)args;
+	return cycle_pack(c, -1);
+}
+
+static int cmd_volume(config_t *c, char **args)
+{
+	if (!args[0]) {
 		printf("volume: %d%%\n", c->volume);
 		return 0;
 	}
-	int v = parse_volume(arg);
+	int v = parse_volume(args[0]);
 	if (v < 0 || v > 100) {
 		fprintf(stderr, "mechsim: volume must be 0-100\n");
 		return 2;
@@ -1549,8 +1635,9 @@ static int cmd_volume(config_t *c, const char *arg)
 	return apply(c, 1u << CF_VOLUME, "volume", text);
 }
 
-static int cmd_mouse(config_t *c, const char *arg)
+static int cmd_mouse(config_t *c, char **args)
 {
+	const char *arg = args[0];
 	if (!arg) {
 		printf("mouse sounds: %s\n\nusage: mechsim mouse on|off|toggle\n", mouse_label(c));
 		return 0;
@@ -1565,14 +1652,18 @@ static int cmd_mouse(config_t *c, const char *arg)
 		fprintf(stderr, "usage: mechsim mouse on|off|toggle\n");
 		return 2;
 	}
+#if MOUSEPACKS
 	/* Load first, so the label reflects a mouse pack that had to be dropped. */
 	if (c->mouse && load_sounds(c) != 0)
 		return 1;
+#endif
 	return apply(c, 1u << CF_MOUSE, "mouse sounds", mouse_label(c));
 }
 
-static int cmd_mousepack(config_t *c, const char *name)
+#if MOUSEPACKS
+static int cmd_mousepack(config_t *c, char **args)
 {
+	const char *name = args[0];
 	if (!name) {
 		printf("current: %s\n\n", c->mousepack[0] ? c->mousepack : "none (borrowed)");
 		print_packs(stdout, g_mouse_dir, c->mousepack, NULL);
@@ -1600,12 +1691,13 @@ static int cmd_mousepack(config_t *c, const char *name)
 		return 1;
 	return apply(c, keys, "mouse pack", c->mousepack[0] ? c->mousepack : "none (borrowed)");
 }
+#endif
 
-/* ------------------------------------------------------------------ install */
+/* --------------------------------------------------------- install / remove */
 
 /* Packs hold only plain files, readable by everyone. Anything else (a symlink
  * could point anywhere) rejects the whole archive. */
-static int tidy_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+static int check_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
 {
 	(void)ftw;
 	if (type == FTW_D)
@@ -1621,12 +1713,17 @@ static int remove_entry(const char *path, const struct stat *st, int type, struc
 	(void)st;
 	(void)type;
 	(void)ftw;
-	remove(path);
-	return 0;
+	return remove(path);
 }
 
-/* Returns unzip's exit status, 127 if it is not installed, or -1. */
-static int run_unzip(int zip, const char *dir)
+/* Delete a directory and its contents without following symlinks. */
+static int remove_tree(const char *path)
+{
+	return nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+/* Extract the open zip file into dir. */
+static int unzip_into(int zip, const char *dir)
 {
 	/* Passing the open file avoids unzip treating the name as a wildcard
 	 * or an option. */
@@ -1638,16 +1735,131 @@ static int run_unzip(int zip, const char *dir)
 		_exit(127);
 	}
 	free(archive);
-	int status;
-	if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
-		return -1;
-	return WEXITSTATUS(status);
+
+	int status, code = -1;
+	if (pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status))
+		code = WEXITSTATUS(status);
+	if (code == 127)
+		fprintf(stderr, "mechsim: please install \"unzip\" first\n");
+	/* 1 means unzip only had warnings, such as Windows path separators. */
+	else if (code != 0 && code != 1)
+		fprintf(stderr, "mechsim: could not extract the archive\n");
+	else if (nftw(dir, check_entry, 16, FTW_PHYS) == 0)
+		return 0;
+	return -1;
 }
 
-/* Add a zipped pack to the audio directory. The zip may hold the pack's files
- * at the top level or inside one folder. Existing packs are never replaced. */
-static int cmd_install(const char *zip, const char *name)
+/* "CherryMX Black - ABS" becomes "cherrymx-black-abs": lowercase, with each run
+ * of spaces, dashes, slashes, quotes and control characters turned into one dash.
+ * Leading dots and dashes are dropped. */
+static void make_pack_name(char *dst, size_t size, const char *title)
 {
+	size_t n = 0;
+	for (; *title && n + 1 < size; title++) {
+		unsigned char ch = (unsigned char)*title;
+		if (isspace(ch) || iscntrl(ch) || strchr("-/\\\"", ch)) {
+			if (n && dst[n - 1] != '-')
+				dst[n++] = '-';
+		} else if (n || ch != '.') {
+			dst[n++] = (char)tolower(ch);
+		}
+	}
+	if (n && dst[n - 1] == '-')
+		n--;
+	dst[n] = 0;
+}
+
+/* Locate the pack in an extracted archive: at its top level, or in its only
+ * pack folder. Returns the pack's path and sets name to a default for it, taken
+ * from the config's "name", else from the folder or zip file name. */
+static char *find_pack_root(const char *dir, const char *zip, char *name, size_t size)
+{
+	char *root = NULL;
+	const char *base = strrchr(zip, '/');
+	char *fallback = format("%s", base ? base + 1 : zip);
+
+	char *config = path_join(dir, "config.json");
+	if (access(config, R_OK) == 0) {
+		size_t len = strlen(fallback);
+		if (len > 4 && strcasecmp(fallback + len - 4, ".zip") == 0)
+			fallback[len - 4] = 0;
+		root = format("%s", dir);
+	} else {
+		char **found;
+		if (find_packs(dir, &found) != 1) {
+			fprintf(stderr, "mechsim: expected one config.json, at the top of the zip "
+				"or inside a single folder\n");
+			free(fallback);
+			free(config);
+			return NULL;
+		}
+		free(fallback);
+		fallback = format("%s", found[0]);
+		root = path_join(dir, found[0]);
+	}
+	free(config);
+
+	config = path_join(root, "config.json");
+	char *text = read_whole_file(config);
+	mj_val *json = text ? mj_parse(text) : NULL;
+	const char *title = json ? mj_str(mj_get(json, "name")) : NULL;
+
+	make_pack_name(name, size, title ? title : "");
+	if (!*name)
+		make_pack_name(name, size, fallback);
+
+	if (json)
+		mj_free(json);
+	free(text);
+	free(config);
+	free(fallback);
+	return root;
+}
+
+/* Move the pack at root into the audio directory as name, provided that it
+ * loads. It is checked inside the staging directory, so a broken pack never
+ * shows up in the pack list. */
+static int add_pack(char *stage, const char *root, const char *name)
+{
+	if (!valid_pack_name(name)) {
+		fprintf(stderr, "mechsim: invalid pack name: '%s'\n"
+			"choose one with: mechsim install FILE.zip NAME\n", name);
+		return -1;
+	}
+
+	int rc = -1;
+	char *staged = path_join(stage, name);
+	char *dest = path_join(g_audio_dir, name);
+	char *audio_dir = g_audio_dir;
+	config_t check = { .mouse = 0 };
+	struct stat st;
+	snprintf(check.pack, sizeof(check.pack), "%s", name);
+
+	if (lstat(dest, &st) == 0) {
+		fprintf(stderr, "mechsim: '%s' already exists in %s\n"
+			"choose another name: mechsim install FILE.zip NAME\n", name, audio_dir);
+	} else if (rename(root, staged) != 0) {
+		perror("mechsim: rename");
+	} else {
+		g_audio_dir = stage;
+		int loaded = load_sounds(&check);
+		g_audio_dir = audio_dir;
+
+		if (loaded == 0 && rename(staged, dest) == 0)
+			rc = 0;
+		else if (loaded == 0)
+			fprintf(stderr, "mechsim: cannot create %s: %s\n", dest, strerror(errno));
+	}
+	free(staged);
+	free(dest);
+	return rc;
+}
+
+/* mechsim install FILE.zip [NAME]. Existing packs are never replaced. */
+static int cmd_install(config_t *c, char **args)
+{
+	(void)c;
+	const char *zip = args[0];
 	int fd = open(zip, O_RDONLY);
 	if (fd < 0) {
 		fprintf(stderr, "mechsim: cannot open %s: %s\n", zip, strerror(errno));
@@ -1668,138 +1880,133 @@ static int cmd_install(const char *zip, const char *name)
 	}
 
 	int rc = 1;
-	char *unpacked = format("%s/.unpacked", stage);
-	char *config = format("%s/config.json", unpacked);
-	char *root = NULL, *staged = NULL, *dest = NULL;
-	char fallback[NAME_LEN];
+	char derived[NAME_LEN];
+	char *unpacked = path_join(stage, ".unpacked");
+	char *root = NULL;
 
-	int status = run_unzip(fd, unpacked);
-	if (status == 127) {
-		fprintf(stderr, "mechsim: please install \"unzip\" first\n");
-		goto done;
-	}
-	/* 1 means unzip only had warnings, such as Windows path separators. */
-	if (status != 0 && status != 1) {
-		fprintf(stderr, "mechsim: could not extract %s\n", zip);
-		goto done;
-	}
-	if (nftw(unpacked, tidy_entry, 16, FTW_PHYS) != 0) {
-		fprintf(stderr, "mechsim: %s was not installed\n", zip);
-		goto done;
-	}
-
-	/* Find the pack, and name it after its folder or else the zip file. */
-	if (access(config, R_OK) == 0) {
-		const char *base = strrchr(zip, '/');
-		base = base ? base + 1 : zip;
-		size_t len = strlen(base);
-		if (len > 4 && strcasecmp(base + len - 4, ".zip") == 0)
-			len -= 4;
-		snprintf(fallback, sizeof(fallback), "%.*s", (int)len, base);
-		root = format("%s", unpacked);
-	} else {
-		char **found;
-		if (find_packs(unpacked, &found) != 1) {
-			fprintf(stderr, "mechsim: expected one config.json, at the top of the zip "
-				"or inside a single folder\n");
-			goto done;
+	if (unzip_into(fd, unpacked) == 0)
+		root = find_pack_root(unpacked, zip, derived, sizeof(derived));
+	if (root) {
+		const char *name = args[1] ? args[1] : derived;
+		if (add_pack(stage, root, name) == 0) {
+			printf("installed '%s' in %s\nuse it with: mechsim pack \"%s\"\n",
+			       name, g_audio_dir, name);
+			rc = 0;
 		}
-		snprintf(fallback, sizeof(fallback), "%s", found[0]);
-		root = path_join(unpacked, found[0]);
 	}
-	if (!name)
-		name = fallback;
-
-	if (!valid_pack_name(name)) {
-		fprintf(stderr, "mechsim: invalid pack name: %s\n"
-			"choose one with: mechsim install FILE.zip NAME\n", name);
-		goto done;
-	}
-	dest = path_join(g_audio_dir, name);
-	struct stat st;
-	if (lstat(dest, &st) == 0) {
-		fprintf(stderr, "mechsim: '%s' already exists in %s\n"
-			"choose another name: mechsim install FILE.zip NAME\n", name, g_audio_dir);
-		goto done;
-	}
-
-	/* Make sure it actually loads before it appears in the pack list. */
-	staged = path_join(stage, name);
-	if (rename(root, staged) != 0) {
-		perror("mechsim: rename");
-		goto done;
-	}
-	config_t check = { .mouse = 0 };
-	snprintf(check.pack, sizeof(check.pack), "%s", name);
-	char *audio_dir = g_audio_dir;
-	g_audio_dir = stage;
-	int loaded = load_sounds(&check);
-	g_audio_dir = audio_dir;
-	if (loaded != 0) {
+	if (rc != 0)
 		fprintf(stderr, "mechsim: %s was not installed\n", zip);
-		goto done;
-	}
 
-	if (rename(staged, dest) != 0) {
-		fprintf(stderr, "mechsim: cannot create %s: %s\n", dest, strerror(errno));
-		goto done;
-	}
-	printf("installed '%s' in %s\nuse it with: mechsim pack \"%s\"\n", name, g_audio_dir, name);
-	rc = 0;
-done:
-	nftw(stage, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
-	free(dest);
-	free(staged);
+	remove_tree(stage);
 	free(root);
-	free(config);
 	free(unpacked);
 	free(stage);
 	close(fd);
 	return rc;
 }
 
+/* mechsim remove NAME */
+static int cmd_remove(config_t *c, char **args)
+{
+	(void)c;
+	const char *name = args[0];
+	if (!pack_exists(g_audio_dir, name)) {
+		fprintf(stderr, "mechsim: no such sound pack: %s\navailable:\n", name);
+		print_packs(stderr, g_audio_dir, "", NULL);
+		return 1;
+	}
+	if (geteuid() != 0) {
+		fprintf(stderr, "mechsim: removing a pack needs root: sudo mechsim remove \"%s\"\n",
+			name);
+		return 1;
+	}
+
+	char *path = path_join(g_audio_dir, name);
+	int rc = remove_tree(path);
+	if (rc != 0)
+		fprintf(stderr, "mechsim: cannot remove %s: %s\n", path, strerror(errno));
+	else
+		printf("removed '%s' from %s\n", name, g_audio_dir);
+	free(path);
+	return rc != 0;
+}
+
 /* --------------------------------------------------------------------- main */
 
 static void usage(FILE *out)
 {
-	fprintf(out,
-		"mechsim - mechanical keyboard sounds\n\n"
-		"Usage: mechsim COMMAND [ARG]\n\n"
-		"  on | off | toggle     start / stop / flip the background player\n"
-		"  rest                  restart (re-reads the config)\n"
-		"  status                show state; exit status 0 if on, 1 if off\n"
-		"  packs                 list sound packs (* selected)\n"
-		"  pack [NAME]           show or switch the sound pack\n"
-		"  next | prev           cycle through sound packs\n"
-		"  vol [N]               show or set the volume, 0-100\n"
-		"  mouse [on|off|toggle] show or set click and wheel sounds\n"
-		"  mousepack [NAME|none] show or set the pack used for clicks\n"
-		"  install ZIP [NAME]    add a zipped sound pack (short: i)\n"
-		"  help, -h, --help      show this help\n\n"
-		"Config: %s\n"
-		"  PACK, MOUSEPACK, VOLUME, MOUSE, NOTIFY\n"
-		"Packs:  %s  (override: MECHSIM_AUDIO_DIR)\n"
-		"Mouse:  %s  (override: MECHSIM_MOUSE_DIR)\n\n"
-		"Needs no root: read access to /dev/input/event* via the 'input' group.\n",
-		g_config_path, g_audio_dir, g_mouse_dir);
+	fputs("mechsim - mechanical keyboard sounds\n\n"
+	      "Usage: mechsim COMMAND [ARG]\n\n"
+	      "  on | off | toggle     start / stop / flip the background player\n"
+	      "  rest                  restart (re-reads the config)\n"
+	      "  status                show state; exit status 0 if on, 1 if off\n"
+	      "  packs                 list sound packs (* selected)\n"
+	      "  pack [NAME]           show or switch the sound pack\n"
+	      "  next | prev           cycle through sound packs\n"
+	      "  vol [N]               show or set the volume, 0-100\n"
+	      "  mouse [on|off|toggle] show or set click and wheel sounds\n"
+#if MOUSEPACKS
+	      "  mousepack [NAME|none] show or set the pack used for clicks\n"
+#endif
+	      "  install ZIP [NAME]    add a zipped sound pack (short: i)\n"
+	      "  remove NAME           delete a sound pack (needs sudo)\n"
+	      "  help, -h, --help      show this help\n\n", out);
+
+	fprintf(out, "Config: %s\n ", g_config_path);
+	for (int k = 0; k < CF_COUNT; k++)
+		fprintf(out, " %s%s", CF_NAMES[k], k + 1 < CF_COUNT ? "," : "\n");
+	fprintf(out, "Packs:  %s  (override: MECHSIM_AUDIO_DIR)\n", g_audio_dir);
+#if MOUSEPACKS
+	fprintf(out, "Mouse:  %s  (override: MECHSIM_MOUSE_DIR)\n", g_mouse_dir);
+#endif
+	fputs("\nPlaying needs no root, only access to /dev/input via the 'input' group.\n", out);
 }
 
-static int one_of(const char *s, const char *const *list)
+enum {
+	CHANGES_STATE,		/* serialised with other such commands */
+	CHANGES_WITH_ARG,	/* the same, but only a query without an argument */
+	READS_STATE,
+	MANAGES_PACKS,		/* often run under sudo: no config or runtime files */
+};
+
+static const struct command {
+	const char *name, *alias;
+	int (*run)(config_t *c, char **args);
+	int kind;
+	int min_args, max_args;
+	const char *syntax;	/* shown when a pack command is misused */
+} COMMANDS[] = {
+	{ "on",        NULL,      cmd_on,        CHANGES_STATE,    0, 0, NULL },
+	{ "off",       NULL,      cmd_off,       CHANGES_STATE,    0, 0, NULL },
+	{ "toggle",    NULL,      cmd_toggle,    CHANGES_STATE,    0, 0, NULL },
+	{ "rest",      "restart", cmd_restart,   CHANGES_STATE,    0, 0, NULL },
+	{ "status",    NULL,      cmd_status,    READS_STATE,      0, 0, NULL },
+	{ "packs",     "list",    cmd_packs,     READS_STATE,      0, 0, NULL },
+	{ "pack",      NULL,      cmd_pack,      CHANGES_WITH_ARG, 0, 1, NULL },
+	{ "next",      NULL,      cmd_next,      CHANGES_STATE,    0, 0, NULL },
+	{ "prev",      NULL,      cmd_prev,      CHANGES_STATE,    0, 0, NULL },
+	{ "vol",       "volume",  cmd_volume,    CHANGES_WITH_ARG, 0, 1, NULL },
+	{ "mouse",     NULL,      cmd_mouse,     CHANGES_WITH_ARG, 0, 1, NULL },
+#if MOUSEPACKS
+	{ "mousepack", NULL,      cmd_mousepack, CHANGES_WITH_ARG, 0, 1, NULL },
+#endif
+	{ "install",   "i",       cmd_install,   MANAGES_PACKS,    1, 2, "FILE.zip [NAME]" },
+	{ "remove",    NULL,      cmd_remove,    MANAGES_PACKS,    1, 1, "NAME" },
+};
+
+static const struct command *find_command(const char *word)
 {
-	for (; *list; list++)
-		if (strcmp(s, *list) == 0)
-			return 1;
-	return 0;
+	for (size_t i = 0; i < sizeof(COMMANDS) / sizeof(COMMANDS[0]); i++) {
+		const struct command *cmd = &COMMANDS[i];
+		if (strcmp(word, cmd->name) == 0 ||
+		    (cmd->alias && strcmp(word, cmd->alias) == 0))
+			return cmd;
+	}
+	return NULL;
 }
 
 int main(int argc, char **argv)
 {
-	static const char *const help[] = { "help", "-h", "--help", NULL };
-	static const char *const plain[] = { "on", "off", "toggle", "rest", "restart",
-					     "status", "packs", "list", "next", "prev", NULL };
-	static const char *const with_arg[] = { "pack", "vol", "volume", "mouse",
-						"mousepack", NULL };
-
 	/* Keep our own descriptors clear of stdin, stdout and stderr. */
 	int fd;
 	do
@@ -1809,64 +2016,42 @@ int main(int argc, char **argv)
 		close(fd);
 
 	init_paths();
-	const char *cmd = argc > 1 ? argv[1] : "help";
-	const char *arg = argc > 2 ? argv[2] : NULL;
-
-	if (one_of(cmd, help)) {
+	const char *word = argc > 1 ? argv[1] : "help";
+	if (!strcmp(word, "help") || !strcmp(word, "-h") || !strcmp(word, "--help")) {
 		usage(stdout);
 		return 0;
 	}
-	/* Often run under sudo, so it must not touch the runtime directory. */
-	if (!strcmp(cmd, "install") || !strcmp(cmd, "i")) {
-		if (argc < 3 || argc > 4) {
-			fprintf(stderr, "usage: mechsim install FILE.zip [NAME]\n");
-			return 2;
-		}
-		return cmd_install(argv[2], argv[3]);
+
+	const struct command *cmd = find_command(word);
+	char **args = argv + 2;
+	int nargs = argc - 2;
+	int fits = cmd && nargs >= cmd->min_args && nargs <= cmd->max_args;
+	if (cmd && !fits && cmd->kind == MANAGES_PACKS) {
+		fprintf(stderr, "usage: mechsim %s %s\n", cmd->name, cmd->syntax);
+		return 2;
 	}
-	int takes_arg = one_of(cmd, with_arg);
-	if ((!takes_arg && !one_of(cmd, plain)) || argc > 2 + takes_arg) {
-		fprintf(stderr, "mechsim: invalid command\n\n");
+	if (!fits) {
+		fputs("mechsim: invalid command\n\n", stderr);
 		usage(stderr);
 		return 2;
 	}
-	init_runtime_paths();
 
-	/* Commands that change state run one at a time. A toggle that arrives
-	 * while another command is busy (a double-tapped keybind) is dropped. */
-	int read_only = !strcmp(cmd, "status") || !strcmp(cmd, "packs") ||
-			!strcmp(cmd, "list") || (takes_arg && !arg);
-	if (!read_only) {
+	if (cmd->kind == MANAGES_PACKS)
+		return cmd->run(NULL, args);
+
+	init_runtime_paths();
+	if (cmd->kind == CHANGES_STATE || (cmd->kind == CHANGES_WITH_ARG && nargs)) {
 		g_cmd_lock = open(g_lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
 		if (g_cmd_lock < 0)
 			die("cannot create lock file in the runtime directory");
-		if (flock(g_cmd_lock, LOCK_EX | (strcmp(cmd, "toggle") ? 0 : LOCK_NB)) != 0)
+		/* A toggle that arrives while another command is busy, as from a
+		 * double-tapped keybind, is dropped. */
+		int nowait = cmd->run == cmd_toggle ? LOCK_NB : 0;
+		if (flock(g_cmd_lock, LOCK_EX | nowait) != 0)
 			return 0;
 	}
 
+	/* Read only once any lock is held, so changes build on each other. */
 	config_t c = load_config();
-
-	if (!strcmp(cmd, "on"))
-		return turn_on(&c);
-	if (!strcmp(cmd, "off"))
-		return turn_off(&c);
-	if (!strcmp(cmd, "toggle"))
-		return player_pid(NULL) ? turn_off(&c) : turn_on(&c);
-	if (!strcmp(cmd, "rest") || !strcmp(cmd, "restart"))
-		return restart(&c);
-	if (!strcmp(cmd, "status"))
-		return cmd_status();
-	if (!strcmp(cmd, "packs") || !strcmp(cmd, "list"))
-		return cmd_packs(&c);
-	if (!strcmp(cmd, "next"))
-		return cmd_cycle(&c, 1);
-	if (!strcmp(cmd, "prev"))
-		return cmd_cycle(&c, -1);
-	if (!strcmp(cmd, "pack"))
-		return cmd_pack(&c, arg);
-	if (!strcmp(cmd, "mouse"))
-		return cmd_mouse(&c, arg);
-	if (!strcmp(cmd, "mousepack"))
-		return cmd_mousepack(&c, arg);
-	return cmd_volume(&c, arg);
+	return cmd->run(&c, args);
 }
