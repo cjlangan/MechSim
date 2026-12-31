@@ -73,7 +73,7 @@ typedef struct {
 typedef struct {
     char pack[NAME_LEN];
 #if MOUSEPACKS
-    char mousepack[NAME_LEN];   /* empty: borrow clicks from the keyboard pack */
+    char mousepack[NAME_LEN];   /* empty: no mouse sounds */
 #endif
     int volume;
     int mouse;
@@ -134,8 +134,8 @@ static int is_dir(const char *path)
 
 enum {
     CF_PACK,
-#if MOUSEPACKS
     CF_MOUSE,
+#if MOUSEPACKS
     CF_MOUSEPACK,
 #endif
     CF_VOLUME,
@@ -145,8 +145,8 @@ enum {
 
 static const char *const CF_NAMES[CF_COUNT] = {
     [CF_PACK] = "PACK",
-#if MOUSEPACKS
     [CF_MOUSE] = "MOUSE",
+#if MOUSEPACKS
     [CF_MOUSEPACK] = "MOUSEPACK",
 #endif
     [CF_VOLUME] = "VOLUME",
@@ -158,15 +158,15 @@ static const char DEFAULT_CONFIG[] =
     "# and run \"mechsim rest\" to apply.\n"
     "\n"
     "# Keyboard sound pack (see \"mechsim packs\").\n"
-    "PACK=leogbog-reaper\n"
-#if MOUSEPACKS
-    "# Separate pack for mouse clicks. Empty borrows from the keyboard pack.\n"
+    "PACK=leobog-reaper\n"
+    "# 1 plays sounds for mouse buttons and the wheel, 0 ignores them.\n"
     "MOUSE=0\n"
-    "MOUSEPACK=\"\"\n"
+#if MOUSEPACKS
+    "# Sound pack for the mouse. Empty means no mouse sounds.\n"
+    "MOUSEPACK=creamy-microswitch\n"
 #endif
     "# 0-100\n"
     "VOLUME=50\n"
-    "# 0 ignores mouse buttons and the wheel.\n"
     "# 0 suppresses desktop notifications.\n"
     "NOTIFY=1\n";
 
@@ -233,10 +233,10 @@ static void read_settings(FILE *f, config_t *c)
         case CF_MOUSEPACK:
             snprintf(c->mousepack, sizeof(c->mousepack), "%s", val);
             break;
+#endif
         case CF_MOUSE:
             c->mouse = parse_bool(val);
             break;
-#endif
         case CF_VOLUME: {
             int v = parse_volume(val);
             if (v < 0)
@@ -255,7 +255,10 @@ static void read_settings(FILE *f, config_t *c)
 
 static config_t load_config(void)
 {
-    config_t c = { .pack = "leogbog-reaper", .volume = 50, .mouse = 0, .notify = 1 };
+    config_t c = { .pack = "leobog-reaper", .volume = 50, .mouse = 0, .notify = 1 };
+#if MOUSEPACKS
+    snprintf(c.mousepack, sizeof(c.mousepack), "creamy-microswitch");
+#endif
     FILE *f = fopen(g_config_path, "r");
     if (f) {
         read_settings(f, &c);
@@ -274,8 +277,8 @@ static char *format_setting(const config_t *c, int key)
     case CF_PACK:       text = c->pack; break;
 #if MOUSEPACKS
     case CF_MOUSEPACK:  text = c->mousepack; break;
-    case CF_MOUSE:      number = c->mouse; break;
 #endif
+    case CF_MOUSE:      number = c->mouse; break;
     case CF_VOLUME:     number = c->volume; break;
     case CF_NOTIFY:     number = c->notify; break;
     }
@@ -895,8 +898,8 @@ static int load_pack(const char *packs_dir, const char *name, int mouse_only)
     return rc;
 }
 
-/* Packs are mostly keyboard-only, so give unmapped mouse buttons a
- * representative click rather than leaving them silent. */
+/* A button or wheel direction the mouse pack leaves out uses another of that
+ * pack's clicks. Nothing is taken from the keyboard pack. */
 static void pick_mouse_fallback(void)
 {
     for (int c = BTN_MOUSE; c <= BTN_TASK; c++) {
@@ -905,11 +908,6 @@ static void pick_mouse_fallback(void)
         if (!g_mouse_release.frames)
             g_mouse_release = g_release[c];
     }
-    if (!g_mouse_press.frames)
-        g_mouse_press = g_generic_n ? g_generic[0] :
-                g_press[KEY_SPACE].frames ? g_press[KEY_SPACE] : g_press[KEY_A];
-    if (!g_mouse_release.frames)
-        g_mouse_release = g_generic_release;
 }
 
 /* Load the sounds c asks for. Does nothing once a load has succeeded. */
@@ -941,12 +939,17 @@ static int load_sounds(config_t *c)
     }
 
 #if MOUSEPACKS
+    /* Drop any mouse entries in the keyboard pack. */
+    for (int i = 0; i < MAX_KEYS; i++)
+        if (is_mouse(i))
+            g_press[i] = g_release[i] = (sample_t){ 0 };
+
     /* A broken mouse pack is dropped with a warning. */
     if (c->mouse && c->mousepack[0] &&
         (!pack_exists(g_mouse_dir, c->mousepack) ||
          load_pack(g_mouse_dir, c->mousepack, 1) != 0)) {
-        fprintf(stderr, "mechsim: mouse pack '%s' unavailable, borrowing clicks from %s\n",
-            c->mousepack, c->pack);
+        fprintf(stderr, "mechsim: mouse pack '%s' unavailable, mouse is silent\n",
+            c->mousepack);
         c->mousepack[0] = 0;
     }
 #endif
@@ -1217,7 +1220,7 @@ static void handle_key(int code, int value)
     sample_t s = value ? g_press[code] : g_release[code];
     if (!s.frames && mouse)
         s = value ? g_mouse_press : g_mouse_release;
-    if (!s.frames) {
+    if (!s.frames && !mouse) {
         if (!value)
             s = g_generic_release;
         else if (g_generic_n)
@@ -1466,7 +1469,7 @@ static const char *mouse_label(const config_t *c)
 {
 #if MOUSEPACKS
     if (c->mouse)
-        return c->mousepack[0] ? c->mousepack : "borrowed";
+        return c->mousepack[0] ? c->mousepack : "no pack";
 #endif
     return c->mouse ? "on" : "off";
 }
@@ -1635,7 +1638,6 @@ static int cmd_volume(config_t *c, char **args)
     return apply(c, 1u << CF_VOLUME, "volume", text);
 }
 
-#if MOUSEPACKS
 static int cmd_mouse(config_t *c, char **args)
 {
     const char *arg = args[0];
@@ -1658,14 +1660,13 @@ static int cmd_mouse(config_t *c, char **args)
         return 1;
     return apply(c, 1u << CF_MOUSE, "mouse sounds", mouse_label(c));
 }
-#endif
 
 #if MOUSEPACKS
 static int cmd_mousepack(config_t *c, char **args)
 {
     const char *name = args[0];
     if (!name) {
-        printf("current: %s\n\n", c->mousepack[0] ? c->mousepack : "none (borrowed)");
+        printf("current: %s\n\n", c->mousepack[0] ? c->mousepack : "none");
         print_packs(stdout, g_mouse_dir, c->mousepack, NULL);
         puts("\nusage: mechsim mousepack NAME|none");
         return 0;
@@ -1689,7 +1690,7 @@ static int cmd_mousepack(config_t *c, char **args)
     /* Refuse a pack that does not load rather than saving it. */
     if (c->mousepack[0] && (load_sounds(c) != 0 || !c->mousepack[0]))
         return 1;
-    return apply(c, keys, "mouse pack", c->mousepack[0] ? c->mousepack : "none (borrowed)");
+    return apply(c, keys, "mouse pack", c->mousepack[0] ? c->mousepack : "none");
 }
 #endif
 
@@ -1944,8 +1945,8 @@ static void usage(FILE *out)
           "  pack [NAME]           show or switch the sound pack\n"
           "  next | prev           cycle through sound packs\n"
           "  vol [N]               show or set the volume, 0-100\n"
-#if MOUSEPACKS
           "  mouse [on|off|toggle] show or set click and wheel sounds\n"
+#if MOUSEPACKS
           "  mousepack [NAME|none] show or set the pack used for clicks\n"
 #endif
           "  install ZIP [NAME]    add a zipped sound pack (short: i)\n"
@@ -1986,8 +1987,8 @@ static const struct command {
     { "next",      NULL,      cmd_next,      CHANGES_STATE,    0, 0, NULL },
     { "prev",      NULL,      cmd_prev,      CHANGES_STATE,    0, 0, NULL },
     { "vol",       "volume",  cmd_volume,    CHANGES_WITH_ARG, 0, 1, NULL },
-#if MOUSEPACKS
     { "mouse",     NULL,      cmd_mouse,     CHANGES_WITH_ARG, 0, 1, NULL },
+#if MOUSEPACKS
     { "mousepack", NULL,      cmd_mousepack, CHANGES_WITH_ARG, 0, 1, NULL },
 #endif
     { "install",   "i",       cmd_install,   MANAGES_PACKS,    1, 2, "FILE.zip [NAME]" },

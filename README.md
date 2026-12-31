@@ -33,6 +33,8 @@ mechsim on               # start in the background (eg-oreo at 50% by default)
 mechsim packs            # list sound packs
 mechsim pack turquoise   # switch packs
 mechsim vol 60           # set the volume
+mechsim mouse on         # add click and wheel sounds (off | toggle)
+mechsim mousepack creamy-microswitch # choose the mouse sound pack
 mechsim install <zip>    # install a custom pack downloaded from mechvibes.com
 mechsim off              # stop
 ```
@@ -80,6 +82,8 @@ Run `mechsim` as your normal user, not with `sudo`. Note that membership in the
 | `packs`, `list` | list sound packs: `*` is selected, `(playing)` is in use |
 | `pack [NAME]` | show or switch the sound pack |
 | `install [ZIP] [NAME]` | install a custom sound pack downloaded from mechvibes.com |
+| `mouse [on\|off\|toggle]` | show or set click and wheel sounds (off by default) |
+| `mousepack [NAME\|none]` | show or set the mouse pack; naming one also turns mouse sounds on |
 | `next`, `prev` | cycle through sound packs, skipping any that fail to load |
 | `vol [N]`, `volume [N]` | show or set the volume, 0-100 |
 | `help`, `-h`, `--help` | show help, including the paths in use |
@@ -89,6 +93,7 @@ Running `mechsim` with no command also shows the help.
 Changes made with `pack`, `next`, `prev`, and `vol`, are
 saved to your config. If the player is on, it restarts to apply them. If it is
 off, they apply the next time you turn it on.
+The same applies to `mouse` and `mousepack`.
 
 ```console
 $ mechsim on
@@ -96,6 +101,32 @@ on (eg-oreo, 50%) pid 4213
 $ mechsim status
 on (pid 4213, pack eg-oreo, volume 50%)
 ```
+
+## Mouse sounds
+
+Mouse sounds are off by default. `mechsim mouse on` plays a sound for mouse
+buttons and the scroll wheel. They come from the mouse pack only, never from the
+keyboard pack. The default mouse pack is `creamy-microswitch`.
+
+To choose a mouse pack:
+
+```bash
+mechsim mousepack          # list mouse packs
+mechsim mousepack creamy-microswitch   # select one, which also turns mouse sounds on
+mechsim mousepack none     # no mouse sounds
+```
+
+`mechsim install` adds keyboard packs only. To add a mouse pack, copy its folder
+(`config.json` and audio files) into the mouse pack directory:
+
+```bash
+sudo cp -r my-mouse /usr/local/share/mechsim/mousepacks/
+```
+
+Recognised names in `config.json` are `MouseLeft`, `MouseRight`, `MouseMiddle`,
+`MouseSide`, `MouseExtra`, `MouseWheelUp`, `MouseWheelDown`, `MouseWheelLeft`
+and `MouseWheelRight`. Rename entries such as `Mouse4` or `Mouse5` to one of
+these. A pack without release sounds is silent when a button is let go.
 
 ## Configuration
 
@@ -105,6 +136,8 @@ created the first time you turn the player on or change a setting.
 
 ```bash
 PACK=leobog-reaper
+MOUSE=0
+MOUSEPACK=creamy-microswitch
 VOLUME=50
 NOTIFY=1
 ```
@@ -112,6 +145,8 @@ NOTIFY=1
 | key | default | meaning |
 |---|---|---|
 | `PACK` | `leobog-reaper` | keyboard sound pack |
+| `MOUSE` | `0` | `1` turns on mouse button and wheel sounds |
+| `MOUSEPACK` | `creamy-microswitch` | mouse sound pack; empty means no mouse sounds |
 | `VOLUME` | `50` | 0-100 |
 | `NOTIFY` | `1` | `0` turns off desktop notifications |
 
@@ -183,6 +218,7 @@ or `/tmp/mechsim-<uid>/`.
 
 | problem | try |
 |---|---|
+| no mouse sounds | run `mechsim mouse on`; touchpad tap-to-click is not picked up |
 | `no readable keyboard devices` | add yourself to the [input group](#input-permission), then log out and back in |
 | `no such sound pack` | run `mechsim packs`; `mechsim help` shows which directory is searched |
 | `cannot open audio output` | check that PulseAudio, or PipeWire with `pipewire-pulse`, is running |

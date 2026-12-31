@@ -5,6 +5,7 @@ SRC_DIR := src
 
 PKGS    := libpulse-simple sndfile
 CFLAGS  += $(shell pkg-config --cflags $(PKGS))
+CFLAGS  += -DMOUSEPACKS=1
 LIBS    := $(shell pkg-config --libs $(PKGS)) -lpthread -lm
 
 BIN     := mechsim
@@ -28,7 +29,7 @@ analysis:
 install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
 	install -d $(DESTDIR)$(PREFIX)/share/mechsim
-	cp -r audio $(DESTDIR)$(PREFIX)/share/mechsim/
+	cp -r audio mousepacks $(DESTDIR)$(PREFIX)/share/mechsim/
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN)
